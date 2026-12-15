@@ -1,5 +1,5 @@
 # Standalone QA repository only. Install as .github/workflows/strict-base-proof.yml.
-# The proof job merges one synthetic control PR into qa-base. It never targets main.
+# Resume the original proof after its synthetic control merged. Never merges into main.
 name: Isolated GitHub strict base proof
 
 on:
@@ -13,7 +13,7 @@ on:
         type: string
         required: true
       control_pr:
-        description: Open synthetic qa-control PR number
+        description: Already merged synthetic qa-control PR number
         type: string
         required: true
 
@@ -80,11 +80,12 @@ jobs:
       group: qa-provider-strict-base-proof
       cancel-in-progress: false
     permissions:
+      actions: read
       checks: read
       contents: write
       pull-requests: read
     steps:
-      - name: Advance QA base and verify rejection for the unchanged target SHA
+      - name: Reuse advanced QA base and test the unchanged target SHA
         env:
           QA_GITHUB_TOKEN: ${{ github.token }}
           QA_TARGET_PR: ${{ inputs.target_pr }}
@@ -94,7 +95,6 @@ jobs:
           node --input-type=module <<'NODE'
           import assert from 'node:assert/strict';
           import { appendFileSync } from 'node:fs';
-          import { setTimeout } from 'node:timers/promises';
 
           const repo = 'andressan101989/branch-merge-rule-lab-20261214';
           const baseRef = 'qa-base';
@@ -169,7 +169,7 @@ jobs:
             };
           }
 
-          async function loadPull(number, source, expectedFile, expectedBase) {
+          async function loadPull(number, source, expectedFile) {
             const [pr, files] = await Promise.all([
               get('/pulls/' + number),
               get('/pulls/' + number + '/files?per_page=2'),
@@ -177,7 +177,6 @@ jobs:
             assert.equal(pr.number, number);
             assert.equal(pr.base.repo.full_name, repo);
             assert.equal(pr.base.ref, baseRef);
-            assert.equal(pr.base.sha, expectedBase);
             assert.equal(pr.head.repo.full_name, repo);
             assert.equal(pr.head.ref, source);
             assert.match(pr.head.sha, shaPattern);
@@ -193,120 +192,102 @@ jobs:
             return pr;
           }
 
-          async function checkOnPull(pr, appId) {
-            const refs = [...new Set([pr.merge_commit_sha, pr.head.sha].filter((sha) => shaPattern.test(sha)))];
-            for (const sha of refs) {
-              const checks = await get('/commits/' + sha + '/check-runs?filter=latest&per_page=100');
-              const matching = checks.check_runs.filter((check) => check.name === context);
-              if (!matching.length) continue;
-              assert.equal(matching.length, 1, 'Ambiguous QA check context');
-              const [check] = matching;
-              assert.equal(check.app.id, appId);
-              assert.equal(check.app.slug, 'github-actions');
-              assert.equal(check.status, 'completed');
-              assert.equal(check.conclusion, 'success');
-              assert.ok(Number.isInteger(check.id) && check.id > 0);
-              assert.ok(check.head_sha === pr.head.sha || check.head_sha === sha);
-              return { id: check.id, sha: check.head_sha };
-            }
-            throw Error('Missing exact successful QA check');
-          }
-
           async function verifyParent(headSha, baseSha) {
             const head = await get('/commits/' + headSha);
             assert.equal(head.sha, headSha);
             assert.deepEqual(head.parents.map((parent) => parent.sha), [baseSha]);
           }
 
-          const initialBase = await protectedBase();
-          const [target, control] = await Promise.all([
-            loadPull(targetNumber, 'qa-target', 'qa/target.txt', initialBase.sha),
-            loadPull(controlNumber, 'qa-control', 'qa/control.txt', initialBase.sha),
-          ]);
-          assert.notEqual(target.head.sha, control.head.sha);
-          for (const pr of [target, control]) {
-            assert.equal(pr.mergeable, true);
-            assert.equal(pr.mergeable_state, 'clean');
-          }
-          const [targetCheck, controlCheck] = await Promise.all([
-            checkOnPull(target, initialBase.checkAppId),
-            checkOnPull(control, initialBase.checkAppId),
-            verifyParent(target.head.sha, initialBase.sha),
-            verifyParent(control.head.sha, initialBase.sha),
-          ]);
-
-          const controlMerge = await request('/pulls/' + controlNumber + '/merge', {
-            method: 'PUT',
-            body: { sha: control.head.sha, merge_method: 'squash' },
-          });
-          assert.equal(controlMerge.status, 200, 'Control merge did not prove merge permission');
-          assert.equal(controlMerge.value.merged, true);
-          const newBase = controlMerge.value.sha;
-          assert.match(newBase, shaPattern);
-          assert.notEqual(newBase, initialBase.sha);
-          await verifyParent(newBase, initialBase.sha);
-
-          let staleTarget;
-          for (let attempt = 0; attempt < 12; attempt++) {
-            const pr = await get('/pulls/' + targetNumber);
-            assert.equal(pr.state, 'open');
-            assert.equal(pr.merged, false);
-            assert.equal(pr.head.sha, target.head.sha);
-            if (pr.base.sha === newBase && pr.mergeable === true && pr.mergeable_state === 'behind') {
-              staleTarget = pr;
-              break;
-            }
-            await setTimeout(2_500);
-          }
-          assert.ok(staleTarget, 'GitHub did not report the unchanged target as mergeable but behind');
-          const [comparison, retainedCheck, beforeAttempt] = await Promise.all([
-            get('/compare/' + newBase + '...' + target.head.sha),
-            get('/check-runs/' + targetCheck.id),
+          // Resume only the exact control transition already completed in the first run.
+          assert.equal(targetNumber, 1);
+          assert.equal(controlNumber, 2);
+          const priorBase = '5f320d043be1be7f4051d103170c2c4a9e8f45b7';
+          const newBase = '0b354c8df173ae156794b948eb3217bfaf3ed45e';
+          const targetHead = '568d1cdcf77f70dc5af66de4a16593da969f96cc';
+          const controlHead = 'f18121dbb60828237babfa4d4b633c1be8f5f7b5';
+          const firstRunId = 49458315189;
+          const [firstRun, beforeAttempt, target, control] = await Promise.all([
+            get('/actions/runs/' + firstRunId),
             protectedBase(),
+            loadPull(targetNumber, 'qa-target', 'qa/target.txt'),
+            get('/pulls/' + controlNumber),
           ]);
+          assert.equal(firstRun.id, firstRunId);
+          assert.equal(firstRun.head_sha, priorBase);
+          assert.equal(firstRun.event, 'workflow_dispatch');
+          assert.equal(firstRun.status, 'completed');
+          assert.equal(firstRun.conclusion, 'failure');
+          assert.equal(firstRun.run_attempt, 1);
+          assert.equal(beforeAttempt.sha, newBase);
+          assert.equal(beforeAttempt.ruleId, 29548932);
+          assert.equal(beforeAttempt.checkAppId, 15368);
+          assert.equal(target.head.sha, targetHead);
+          assert.equal(target.mergeable, true);
+          assert.equal(control.base.ref, baseRef);
+          assert.equal(control.base.repo.full_name, repo);
+          assert.equal(control.head.repo.full_name, repo);
+          assert.equal(control.head.sha, controlHead);
+          assert.equal(control.state, 'closed');
+          assert.equal(control.merged, true);
+          assert.equal(control.merge_commit_sha, newBase);
+          assert.equal(control.merged_by.login, 'github-actions[bot]');
+          const [comparison, targetCheck] = await Promise.all([
+            get('/compare/' + newBase + '...' + targetHead),
+            get('/check-runs/151981268143'),
+            verifyParent(targetHead, priorBase),
+            verifyParent(controlHead, priorBase),
+            verifyParent(newBase, priorBase),
+          ]);
+          assert.equal(targetCheck.name, context);
+          assert.equal(targetCheck.app.id, beforeAttempt.checkAppId);
+          assert.equal(targetCheck.app.slug, 'github-actions');
+          assert.equal(targetCheck.status, 'completed');
+          assert.equal(targetCheck.conclusion, 'success');
+          assert.equal(targetCheck.head_sha, targetHead);
           assert.equal(comparison.status, 'diverged');
-          assert.equal(comparison.merge_base_commit.sha, initialBase.sha);
+          assert.equal(comparison.merge_base_commit.sha, priorBase);
           assert.equal(comparison.ahead_by, 1);
           assert.equal(comparison.behind_by, 1);
-          assert.equal(retainedCheck.name, context);
-          assert.equal(retainedCheck.head_sha, targetCheck.sha);
-          assert.equal(retainedCheck.app.id, initialBase.checkAppId);
-          assert.equal(retainedCheck.conclusion, 'success');
-          assert.deepEqual(beforeAttempt, { ...initialBase, sha: newBase });
 
-          const rejection = await request('/pulls/' + targetNumber + '/merge', {
+          // The PR payload can retain its previous base SHA. The branch read and
+          // exact commit comparison establish the base and ancestry independently.
+          const response = await request('/pulls/' + targetNumber + '/merge', {
             method: 'PUT',
-            body: { sha: target.head.sha, merge_method: 'squash' },
+            body: { sha: targetHead, merge_method: 'squash' },
           });
           const [after, afterBase] = await Promise.all([get('/pulls/' + targetNumber), protectedBase()]);
-          assert.equal(after.number, targetNumber);
-          assert.equal(after.state, 'open', 'Stale target PR must remain open');
-          assert.equal(after.merged, false);
-          assert.equal(after.head.sha, target.head.sha);
-          assert.equal(after.base.sha, newBase);
-          assert.equal(after.mergeable_state, 'behind');
-          assert.deepEqual(afterBase, beforeAttempt);
-          const message = typeof rejection.value.message === 'string' ? rejection.value.message : '';
-          assert.ok([405, 409, 422].includes(rejection.status), 'GitHub did not reject the stale merge');
-          assert.match(message, /out.of.date|up.to.date|behind|base.+(?:changed|modified|advanced)|not mergeable/i,
-            'GitHub rejection did not describe a stale base or blocked merge');
-          assert.doesNotMatch(message, /head.+(?:modified|mismatch)|permission|resource not accessible/i);
-
+          const message = typeof response.value.message === 'string' ? response.value.message : '';
           const proof = {
-            result: 'GITHUB_REJECTED_UNCHANGED_HEAD_AFTER_QA_BASE_ADVANCED',
             repository: repo,
             runId: process.env.GITHUB_RUN_ID,
+            firstRunId,
             baseRef,
-            rulesetId: initialBase.ruleId,
+            rulesetId: beforeAttempt.ruleId,
             requiredCheck: context,
-            checkAppId: initialBase.checkAppId,
-            priorBase: initialBase.sha,
+            checkAppId: beforeAttempt.checkAppId,
+            priorBase,
             newBase,
-            target: { number: targetNumber, sha: target.head.sha, before: 'clean', after: 'behind', checkId: targetCheck.id },
-            control: { number: controlNumber, sha: control.head.sha, checkId: controlCheck.id, requestId: controlMerge.requestId },
-            deniedMerge: { httpStatus: rejection.status, requestId: rejection.requestId },
+            observedBaseAfter: afterBase.sha,
+            target: {
+              number: targetNumber, sha: targetHead, shaAfter: after.head.sha, checkId: targetCheck.id,
+              reportedBaseBefore: target.base.sha, reportedStateBefore: target.mergeable_state,
+              reportedBaseAfter: after.base.sha, reportedStateAfter: after.mergeable_state,
+              state: after.state, merged: after.merged,
+            },
+            control: { number: controlNumber, sha: controlHead, mergedAt: control.merged_at },
+            mergeResponse: { httpStatus: response.status, requestId: response.requestId, message },
           };
           const evidence = JSON.stringify(proof, null, 2);
           console.log(evidence);
           appendFileSync(process.env.GITHUB_STEP_SUMMARY, '### GitHub provider proof\n\n' + '```json\n' + evidence + '\n```\n');
+
+          assert.ok([405, 409, 422].includes(response.status), 'GitHub did not reject the stale merge');
+          assert.match(message, /out.of.date|up.to.date|behind|base.+(?:changed|modified|advanced)/i,
+            'GitHub rejection did not explicitly describe an outdated base');
+          assert.doesNotMatch(message, /head.+(?:modified|mismatch)|permission|resource not accessible/i);
+          assert.equal(after.state, 'open', 'Stale target PR must remain open');
+          assert.equal(after.merged, false);
+          assert.equal(after.head.sha, targetHead);
+          assert.deepEqual(afterBase, beforeAttempt);
+          console.log('GITHUB_REJECTED_UNCHANGED_HEAD_AFTER_QA_BASE_ADVANCED');
           NODE
